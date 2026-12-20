@@ -1,0 +1,7 @@
+# DevBlog
+
+Run one worker per Telegram bot (no other poller or webhook). The legacy Vercel handler remains independent. Build and test inside this nested module with go test ./..., go vet ./... and CGO_ENABLED=0 GOOS=linux go build -o devblog . on Linux. Install the executable in /usr/local/bin and the unit in /etc/systemd/system.
+
+Use a mode 0700 /opt/devblog directory. Create telegram.env with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, sheet.env with SHEET_ID, and google.json with the service account credential. Keep secret files mode 0600. Share only the target workbook with the service account. Enable devblog.service after systemctl daemon-reload. Rotate Telegram credentials together with all other senders.
+
+Findings (first tab, sheet id 0) is append-only. A:I are unique ASCII id, date, category, title, description, HTTPS link, score, optional experiment, ready. J:Q store Telegram message id, like/dislike, saved, experiment, seen, published, update id and previous flags. Reactions (sheet id 1) stores update id, date, finding id, action, result and message id. Keep row order stable and use filter views. The worker writes pending before sending. Inspect pending/uncertain rows manually before any retry to avoid duplicate messages. A single worker owns status and reactions. Telegram commands: /devblog /history /saved /experiments /published /stats /preferences. Lists show the last ten matches.

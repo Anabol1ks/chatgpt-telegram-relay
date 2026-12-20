@@ -1,0 +1,24 @@
+[Unit]
+Description=DevBlog Telegram and Sheets
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+[Service]
+DynamicUser=yes
+StateDirectory=devblog
+WorkingDirectory=/var/lib/devblog
+LoadCredential=google.json:/opt/devblog/google.json
+Environment=GOOGLE_APPLICATION_CREDENTIALS=%d/google.json
+LoadCredential=telegram:/opt/devblog/telegram.env
+EnvironmentFile=/opt/devblog/sheet.env
+ExecStart=/usr/local/bin/devblog
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+MemoryMax=128M
+[Install]
+WantedBy=multi-user.target

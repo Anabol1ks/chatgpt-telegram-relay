@@ -56,8 +56,17 @@ func keyboard(r []string) M {
 
 type Message struct {
 	ID   int64 `json:"message_id"`
-	Chat struct{ ID int64 }
-	Text string
+	Date int64 `json:"date"`
+	Chat struct {
+		ID   int64
+		Type string
+	}
+	From struct {
+		ID    int64
+		IsBot bool `json:"is_bot"`
+	}
+	Text  string
+	Voice *VoiceMessage `json:"voice"`
 }
 type Callback struct {
 	ID, Data string
@@ -89,6 +98,18 @@ func lookup(rs [][]string, q Callback) (int, int) {
 func handle(u Update) error {
 	q := u.Q
 	if q.ID == "" {
+		if voiceEnabled && u.Message.Voice != nil {
+			if voiceInbox != nil {
+				return voiceInbox.accept(u.Message, owner)
+			}
+			if isOwnerPrivate(u.Message, owner) {
+				select {
+				case voiceUnavailable <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		}
 		if fmt.Sprint(u.Message.Chat.ID) == owner {
 			return menu(u.Message.Text)
 		}

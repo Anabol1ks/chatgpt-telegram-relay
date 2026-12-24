@@ -87,6 +87,12 @@ func commit(n int, state []string, event []string) error {
 	return call(client, "POST", sheet+":batchUpdate", M{"requests": []M{update, appendText(1, event...)}}, nil)
 }
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--authorize-voice-drive" {
+		if err := authorizeVoiceDrive(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	ctx := context.Background()
 	key, e := os.ReadFile(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"))
 	if e != nil {
@@ -131,6 +137,23 @@ func main() {
 	var hook struct{ URL string }
 	if e = telegram("getWebhookInfo", M{}, &hook); e != nil || hook.URL != "" {
 		log.Fatal("webhook active or unavailable ", e)
+	}
+	// Voice ingress is optional and cannot prevent the existing DevBlog worker
+	// from starting when the feature is not configured.
+	if os.Getenv("NOTES_TELEGRAM_ENABLED") == "1" {
+		voiceEnabled = true
+		inbox, err := configureVoiceInbox(ctx, token)
+		if err != nil {
+			log.Print("voice ingress spool unavailable")
+			go func() {
+				for range voiceUnavailable {
+					_ = telegram("sendMessage", M{"chat_id": owner, "text": "Запись не принята: хранилище заметок недоступно. Повторите позже."}, nil)
+				}
+			}()
+		} else {
+			voiceInbox = inbox
+			go inbox.run(ctx)
+		}
 	}
 	log.Print("DevBlog ready")
 	run()

@@ -21,10 +21,14 @@ import (
 
 const maxVoiceBytes = 16 << 20       // same ceiling as Grisha OS notes
 const maxSpoolAudioBytes = 128 << 20 // avoid filling the existing VPS during outages
+const maxReceipts = 256
+const maxReceiptBytes = 4096
+const maxReceiptQueueBytes = maxReceipts * maxReceiptBytes
+const receiptRetention = 7 * 24 * time.Hour // Telegram retains unconsumed updates <=24h; keep longer
 var (
 	voiceEnabled     bool
 	voiceInbox       *voiceSpool
-	voiceUnavailable = make(chan struct{}, 1)
+	voiceUnavailable = make(chan string, 1)
 	errInvalidVoice  = errors.New("invalid or oversized voice recording")
 	voiceIDPattern   = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 	voicePathPattern = regexp.MustCompile("^[A-Za-z0-9_./-]+$")
@@ -63,6 +67,7 @@ type voiceReceipt struct {
 type voiceDrive interface {
 	reserve(context.Context) (string, string, error)
 	ensure(context.Context, string, string, string, []byte, string) error
+	recoverArchived(context.Context, voiceReceipt, []byte, []byte) (bool, error)
 }
 
 type voiceSpool struct {
@@ -125,7 +130,64 @@ func (s *voiceSpool) save(r voiceReceipt) error {
 	if err != nil {
 		return err
 	}
+	if len(b) > maxReceiptBytes {
+		return errors.New("voice receipt exceeds size limit")
+	}
 	return atomicSpoolWrite(s.receiptPath(r.ID), b)
+}
+
+func (s *voiceSpool) capacity() (bool, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return false, err
+	}
+	var count int
+	var used int64
+	for _, entry := range entries {
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		if !strings.HasSuffix(entry.Name(), ".json") || !voiceIDPattern.MatchString(id) {
+			continue
+		}
+		info, e := entry.Info()
+		if e != nil {
+			return false, e
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxReceiptBytes {
+			return false, errors.New("invalid spool receipt")
+		}
+		count++
+		used += info.Size()
+	}
+	// Reserve the full bounded record size; existing receipts may grow while
+	// the uploader stores generated Drive IDs and retry metadata.
+	return count < maxReceipts && used <= maxReceiptQueueBytes-maxReceiptBytes, nil
+}
+
+func (s *voiceSpool) capacityNotice() error {
+	// One fixed-size, durable coalesced notice is reserved outside the receipt
+	// budget. Advance Telegram offset only after this marker is durable.
+	return atomicSpoolWrite(filepath.Join(s.dir, "capacity.notice"), []byte("queue full"))
+}
+
+func (s *voiceSpool) notifyCapacity() {
+	queued := filepath.Join(s.dir, "capacity.notice")
+	sending := filepath.Join(s.dir, "capacity-sending.notice")
+	if _, err := os.Stat(sending); err != nil {
+		if !os.IsNotExist(err) {
+			log.Print("voice capacity notice unavailable")
+			return
+		}
+		if err = os.Rename(queued, sending); err != nil {
+			if !os.IsNotExist(err) {
+				log.Print("voice capacity notice unavailable")
+			}
+			return
+		}
+	}
+	s.notify("Очередь голосовых заметок заполнена. Одна или несколько записей не приняты; повторите позже.")
+	if err := os.Remove(sending); err != nil && !os.IsNotExist(err) {
+		log.Print("voice capacity notice cleanup failed")
+	}
 }
 
 func (s *voiceSpool) accept(m Message, allowed string) error {
@@ -137,6 +199,13 @@ func (s *voiceSpool) accept(m Message, allowed string) error {
 		return nil
 	} else if !os.IsNotExist(err) {
 		return errors.New("voice receipt unavailable")
+	}
+	space, err := s.capacity()
+	if err != nil {
+		return errors.New("voice receipt capacity unavailable")
+	}
+	if !space {
+		return s.capacityNotice()
 	}
 	r := voiceReceipt{ID: id, FileID: m.Voice.FileID, Created: time.Unix(m.Date, 0).UTC().Format(time.RFC3339), State: "pending"}
 	if m.Date <= 0 || r.FileID == "" || len(r.FileID) > 1024 || m.Voice.FileSize < 0 || m.Voice.FileSize > maxVoiceBytes {
@@ -233,6 +302,7 @@ func (s *voiceSpool) upload(ctx context.Context, r *voiceReceipt) error {
 	}
 	// The receipt stores the generated Drive IDs and content checksum BEFORE
 	// requesting either create. Replaying a lost response never allocates new files.
+	replay := r.AudioID != "" && r.NoteID != ""
 	if r.AudioID == "" && r.NoteID == "" {
 		audioID, noteID, e := s.drives.reserve(ctx)
 		if e != nil {
@@ -246,10 +316,20 @@ func (s *voiceSpool) upload(ctx context.Context, r *voiceReceipt) error {
 	if err = s.save(*r); err != nil {
 		return err
 	}
+	md := voiceMarkdown(*r)
+	if replay {
+		done, e := s.drives.recoverArchived(ctx, *r, b, md)
+		if e != nil {
+			return e
+		}
+		if done {
+			return nil
+		}
+	}
 	if err = s.drives.ensure(ctx, r.AudioID, r.ID+".ogg", "audio/ogg", b, r.ID); err != nil {
 		return err
 	}
-	if err = s.drives.ensure(ctx, r.NoteID, r.ID+".md", "text/markdown", voiceMarkdown(*r), r.ID); err != nil {
+	if err = s.drives.ensure(ctx, r.NoteID, r.ID+".md", "text/markdown", md, r.ID); err != nil {
 		return err
 	}
 	return nil
@@ -275,6 +355,7 @@ func (s *voiceSpool) terminal(r voiceReceipt) {
 }
 
 func (s *voiceSpool) drain(ctx context.Context, now time.Time) {
+	s.notifyCapacity()
 	files, err := os.ReadDir(s.dir)
 	if err != nil {
 		log.Print("voice spool list failed")
@@ -292,6 +373,11 @@ func (s *voiceSpool) drain(ctx context.Context, now time.Time) {
 		if !voiceIDPattern.MatchString(id) {
 			continue
 		}
+		finfo, e := f.Info()
+		if e != nil || !finfo.Mode().IsRegular() || finfo.Size() > maxReceiptBytes {
+			log.Print("voice receipt invalid")
+			continue
+		}
 		data, err := os.ReadFile(s.receiptPath(id))
 		var r voiceReceipt
 		if err != nil || json.Unmarshal(data, &r) != nil || r.ID != id {
@@ -300,6 +386,13 @@ func (s *voiceSpool) drain(ctx context.Context, now time.Time) {
 		}
 		if r.State == "done" || r.State == "rejected" {
 			s.terminal(r) // recovery after crash between receipt and cleanup
+			if r.Notified && now.Sub(finfo.ModTime()) > receiptRetention {
+				if _, e := os.Stat(s.audioPath(id)); os.IsNotExist(e) {
+					if e = os.Remove(s.receiptPath(id)); e != nil {
+						log.Print("voice expired receipt cleanup failed")
+					}
+				}
+			}
 			continue
 		}
 		if r.State != "pending" || now.Before(r.Next) {

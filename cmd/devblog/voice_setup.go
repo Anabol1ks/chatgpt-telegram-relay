@@ -18,13 +18,19 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
+func validPickedFolders(ids, inbox, archive string) bool {
+	p := strings.Split(ids, ",")
+	return len(p) == 2 && ((p[0] == inbox && p[1] == archive) || (p[0] == archive && p[1] == inbox))
+}
+
 // This optional, interactive, LOCAL bootstrap never contacts Telegram or
 // Sheets. Run on the owner's trusted workstation, not on the deployed VPS.
 func authorizeVoiceDrive(args []string) error {
-	if len(args) != 4 || !driveIDPattern.MatchString(args[1]) || !driveIDPattern.MatchString(args[2]) || args[1] == args[2] {
-		return errors.New("usage: devblog --authorize-voice-drive DESKTOP_CLIENT_JSON ROOT_ID INBOX_ID OUTPUT_JSON")
+	if len(args) != 5 || !driveIDPattern.MatchString(args[1]) || !driveIDPattern.MatchString(args[2]) || !driveIDPattern.MatchString(args[3]) ||
+		args[1] == args[2] || args[1] == args[3] || args[2] == args[3] {
+		return errors.New("usage: devblog --authorize-voice-drive DESKTOP_CLIENT_JSON ROOT_ID INBOX_ID ARCHIVE_ID OUTPUT_JSON")
 	}
-	if _, err := os.Stat(args[3]); !os.IsNotExist(err) {
+	if _, err := os.Stat(args[4]); !os.IsNotExist(err) {
 		return errors.New("output already exists or is inaccessible; choose a fresh private path")
 	}
 	f, err := os.Open(args[0])
@@ -77,7 +83,7 @@ func authorizeVoiceDrive(args []string) error {
 		}
 		q := r.URL.Query()
 		res := authResult{code: q.Get("code"), valid: q.Get("error") == "" && q.Get("code") != "" &&
-			q.Get("picked_file_ids") == args[2] && q.Get("scope") == notesDriveScope}
+			validPickedFolders(q.Get("picked_file_ids"), args[2], args[3]) && q.Get("scope") == notesDriveScope}
 		select {
 		case result <- res:
 		default:
@@ -89,10 +95,10 @@ func authorizeVoiceDrive(args []string) error {
 	defer srv.Close()
 	authURL := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier),
 		oauth2.SetAuthURLParam("prompt", "consent"), oauth2.SetAuthURLParam("trigger_onepick", "true"),
-		oauth2.SetAuthURLParam("allow_folder_selection", "true"), oauth2.SetAuthURLParam("file_ids", args[2]),
+		oauth2.SetAuthURLParam("allow_folder_selection", "true"), oauth2.SetAuthURLParam("allow_multiple", "true"), oauth2.SetAuthURLParam("file_ids", args[2]+","+args[3]),
 		oauth2.SetAuthURLParam("mimetypes", "application/vnd.google-apps.folder"),
 		oauth2.SetAuthURLParam("include_granted_scopes", "false"))
-	fmt.Println("Open this local authorization URL in your trusted browser; choose only 03_ВХОДЯЩИЕ:")
+	fmt.Println("Open this local authorization URL in your trusted browser; choose only 03_ВХОДЯЩИЕ and its _архив folder:")
 	fmt.Println(authURL)
 	var res authResult
 	select {
@@ -112,30 +118,33 @@ func authorizeVoiceDrive(args []string) error {
 		return errors.New("unexpected OAuth token scope")
 	}
 	d := &notesDriveClient{client: cfg.Client(ctx, token), api: "https://www.googleapis.com/drive/v3",
-		uploadAPI: "https://www.googleapis.com/upload/drive/v3", root: args[1], inbox: args[2]}
+		uploadAPI: "https://www.googleapis.com/upload/drive/v3", root: args[1], inbox: args[2], archive: args[3]}
 	if err = d.verifyFolder(ctx); err != nil {
 		return errors.New("Drive folder verification failed; no credential written")
 	}
-	output, err := os.OpenFile(args[3], os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err = d.verifyArchive(ctx); err != nil {
+		return errors.New("Drive archive verification failed; no credential written")
+	}
+	output, err := os.OpenFile(args[4], os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return errors.New("cannot create private credential file")
 	}
 	cfgFile := notesOAuth{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, RefreshToken: token.RefreshToken,
-		Scope: notesDriveScope, RootID: args[1], InboxID: args[2]}
+		Scope: notesDriveScope, RootID: args[1], InboxID: args[2], ArchiveID: args[3]}
 	if err = json.NewEncoder(output).Encode(cfgFile); err != nil {
 		_ = output.Close()
-		_ = os.Remove(args[3])
+		_ = os.Remove(args[4])
 		return errors.New("credential write failed")
 	}
 	if err = output.Sync(); err != nil {
 		_ = output.Close()
-		_ = os.Remove(args[3])
+		_ = os.Remove(args[4])
 		return errors.New("credential sync failed")
 	}
 	if err = output.Close(); err != nil {
-		_ = os.Remove(args[3])
+		_ = os.Remove(args[4])
 		return errors.New("credential close failed")
 	}
-	fmt.Println("Verified the exact inbox. Credential saved to the requested private file; do not print or commit it.")
+	fmt.Println("Verified the exact inbox and archive. Credential saved to the requested private file; do not print or commit it.")
 	return nil
 }

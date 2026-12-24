@@ -142,14 +142,19 @@ func main() {
 	// from starting when the feature is not configured.
 	if os.Getenv("NOTES_TELEGRAM_ENABLED") == "1" {
 		voiceEnabled = true
+		go func() {
+			var last time.Time
+			for msg := range voiceUnavailable {
+				if time.Since(last) < 5*time.Minute {
+					continue
+				}
+				last = time.Now()
+				_ = telegram("sendMessage", M{"chat_id": owner, "text": msg}, nil)
+			}
+		}()
 		inbox, err := configureVoiceInbox(ctx, token)
 		if err != nil {
 			log.Print("voice ingress spool unavailable")
-			go func() {
-				for range voiceUnavailable {
-					_ = telegram("sendMessage", M{"chat_id": owner, "text": "Запись не принята: хранилище заметок недоступно. Повторите позже."}, nil)
-				}
-			}()
 		} else {
 			voiceInbox = inbox
 			go inbox.run(ctx)

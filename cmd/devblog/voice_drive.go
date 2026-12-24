@@ -33,11 +33,12 @@ type notesOAuth struct {
 	Scope        string `json:"scope"`
 	RootID       string `json:"root_id"`
 	InboxID      string `json:"inbox_id"`
+	ArchiveID    string `json:"archive_id,omitempty"`
 }
 
 type notesDriveClient struct {
-	client                      *http.Client
-	api, uploadAPI, root, inbox string
+	client                               *http.Client
+	api, uploadAPI, root, inbox, archive string
 }
 
 type notesDriveFile struct {
@@ -116,12 +117,71 @@ func (d *notesDriveClient) reserve(ctx context.Context) (string, string, error) 
 	return r.IDs[0], r.IDs[1], nil
 }
 
-func (d *notesDriveClient) verifyFile(f notesDriveFile, id, name, mimeType, hash, captureID string) error {
+func verifyDriveFileAt(f notesDriveFile, id, name, mimeType, hash, captureID, parent string) error {
 	if f.ID != id || f.Name != name || f.MimeType != mimeType || f.Trashed || len(f.Parents) != 1 ||
-		f.Parents[0] != d.inbox || f.Sha256Checksum != hash || f.AppProperties["captureId"] != captureID {
+		f.Parents[0] != parent || f.Sha256Checksum != hash || f.AppProperties["captureId"] != captureID {
 		return errors.New("Drive item verification failed")
 	}
 	return nil
+}
+
+func (d *notesDriveClient) verifyFile(f notesDriveFile, id, name, mimeType, hash, captureID string) error {
+	return verifyDriveFileAt(f, id, name, mimeType, hash, captureID, d.inbox)
+}
+
+func (d *notesDriveClient) verifyArchive(ctx context.Context) error {
+	if !driveIDPattern.MatchString(d.archive) || d.archive == d.inbox || d.archive == d.root {
+		return errors.New("archive is not authorized")
+	}
+	f, err := d.get(ctx, d.archive)
+	if err != nil {
+		return err
+	}
+	if f.ID != d.archive || f.Name != "_архив" || f.MimeType != "application/vnd.google-apps.folder" ||
+		f.Trashed || len(f.Parents) != 1 || f.Parents[0] != d.inbox {
+		return errors.New("archive authorization or location changed")
+	}
+	return nil
+}
+
+// When replaying durable IDs, inspect BOTH reserved files before issuing any
+// create. Dot may have already processed and moved the pair after the MD upload
+// but before this worker persisted its done receipt. Never write into archive.
+func (d *notesDriveClient) recoverArchived(ctx context.Context, r voiceReceipt, audio, md []byte) (bool, error) {
+	if err := d.verifyFolder(ctx); err != nil {
+		return false, err
+	}
+	a, aerr := d.get(ctx, r.AudioID)
+	n, nerr := d.get(ctx, r.NoteID)
+	var status driveHTTPError
+	missing := func(err error) bool { return errors.As(err, &status) && status == http.StatusNotFound }
+	if aerr != nil && !missing(aerr) {
+		return false, aerr
+	}
+	if nerr != nil && !missing(nerr) {
+		return false, nerr
+	}
+	outside := func(f notesDriveFile, err error) bool {
+		return err == nil && (len(f.Parents) != 1 || f.Parents[0] != d.inbox)
+	}
+	if !outside(a, aerr) && !outside(n, nerr) {
+		return false, nil
+	}
+	// Partial move (or unknown location) is not completion. Do not repair by
+	// creating another item: the night worker may still be archiving the pair.
+	if aerr != nil || nerr != nil {
+		return false, errors.New("reserved pair partially archived")
+	}
+	if err := d.verifyArchive(ctx); err != nil {
+		return false, err
+	}
+	if err := verifyDriveFileAt(a, r.AudioID, r.ID+".ogg", "audio/ogg", voiceSHA(audio), r.ID, d.archive); err != nil {
+		return false, err
+	}
+	if err := verifyDriveFileAt(n, r.NoteID, r.ID+".md", "text/markdown", voiceSHA(md), r.ID, d.archive); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (d *notesDriveClient) ensure(ctx context.Context, id, name, mimeType string, data []byte, captureID string) error {
@@ -194,7 +254,8 @@ func configuredNotesDrive(ctx context.Context) (voiceDrive, error) {
 	var c notesOAuth
 	if json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&c) != nil ||
 		c.Scope != notesDriveScope || c.ClientID == "" || c.ClientSecret == "" || c.RefreshToken == "" ||
-		!driveIDPattern.MatchString(c.RootID) || !driveIDPattern.MatchString(c.InboxID) || c.RootID == c.InboxID {
+		!driveIDPattern.MatchString(c.RootID) || !driveIDPattern.MatchString(c.InboxID) || c.RootID == c.InboxID ||
+		(c.ArchiveID != "" && (!driveIDPattern.MatchString(c.ArchiveID) || c.ArchiveID == c.RootID || c.ArchiveID == c.InboxID)) {
 		return nil, errors.New("Drive OAuth configuration invalid")
 	}
 	cfg := oauth2.Config{ClientID: c.ClientID, ClientSecret: c.ClientSecret, Scopes: []string{notesDriveScope}, Endpoint: google.Endpoint}
@@ -205,7 +266,7 @@ func configuredNotesDrive(ctx context.Context) (voiceDrive, error) {
 	client := cfg.Client(oauthCtx, &oauth2.Token{RefreshToken: c.RefreshToken})
 	client.Timeout = 45 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &notesDriveClient{client: client, api: "https://www.googleapis.com/drive/v3", uploadAPI: "https://www.googleapis.com/upload/drive/v3", root: c.RootID, inbox: c.InboxID}, nil
+	return &notesDriveClient{client: client, api: "https://www.googleapis.com/drive/v3", uploadAPI: "https://www.googleapis.com/upload/drive/v3", root: c.RootID, inbox: c.InboxID, archive: c.ArchiveID}, nil
 }
 
 func configureVoiceInbox(ctx context.Context, token string) (*voiceSpool, error) {

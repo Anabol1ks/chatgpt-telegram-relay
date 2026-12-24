@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -100,11 +101,19 @@ func handle(u Update) error {
 	if q.ID == "" {
 		if voiceEnabled && u.Message.Voice != nil {
 			if voiceInbox != nil {
-				return voiceInbox.accept(u.Message, owner)
+				err := voiceInbox.accept(u.Message, owner)
+				if err != nil {
+					select {
+					case voiceUnavailable <- "Не удалось записать голосовую заметку на диск. Сообщение остаётся на повтор; не отправляйте его заново.":
+					default:
+					}
+					return errors.New("voice spool write failed; Telegram offset retained")
+				}
+				return nil
 			}
 			if isOwnerPrivate(u.Message, owner) {
 				select {
-				case voiceUnavailable <- struct{}{}:
+				case voiceUnavailable <- "Запись не принята: хранилище заметок недоступно. Повторите позже.":
 				default:
 				}
 			}
@@ -265,11 +274,8 @@ func run() {
 				break
 			}
 			offset = u.ID + 1
-			if err := os.WriteFile("offset.tmp", []byte(fmt.Sprint(offset)), 0600); err != nil {
-				log.Fatal(err)
-			}
-			if err := os.Rename("offset.tmp", "offset"); err != nil {
-				log.Fatal(err)
+			if err := atomicSpoolWrite("offset", []byte(fmt.Sprint(offset))); err != nil {
+				log.Fatal("Telegram offset persistence failed")
 			}
 		}
 		if err := dispatch(); err != nil {
